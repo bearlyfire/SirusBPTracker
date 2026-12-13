@@ -25,6 +25,52 @@ local CLASS_COLORS = {
     ["WARLOCK"]     = "9482c9", ["DRUID"]       = "ff7d0a",
 }
 
+local CLASS_TOKENS_BY_NAME = {
+    ["воин"] = "WARRIOR", ["warrior"] = "WARRIOR",
+    ["паладин"] = "PALADIN", ["paladin"] = "PALADIN",
+    ["охотник"] = "HUNTER", ["hunter"] = "HUNTER",
+    ["разбойник"] = "ROGUE", ["rogue"] = "ROGUE",
+    ["жрец"] = "PRIEST", ["priest"] = "PRIEST",
+    ["рыцарь смерти"] = "DEATHKNIGHT", ["death knight"] = "DEATHKNIGHT",
+    ["шаман"] = "SHAMAN", ["shaman"] = "SHAMAN",
+    ["маг"] = "MAGE", ["mage"] = "MAGE",
+    ["чернокнижник"] = "WARLOCK", ["warlock"] = "WARLOCK",
+    ["друид"] = "DRUID", ["druid"] = "DRUID"
+}
+
+local function ResolveClassToken(class)
+    if type(class) == "number" and GetClassInfo then
+        local _, classFile = GetClassInfo(class)
+        class = classFile
+    end
+    if type(class) == "string" then
+        class = string.upper(class)
+        if CLASS_COLORS[class] then return class end
+        local localizedToken = CLASS_TOKENS_BY_NAME[string.lower(class)]
+        if localizedToken then return localizedToken end
+    end
+    return nil
+end
+
+local function ExtractClassFromPlayerInfo(playerInfo, classFile, className)
+    if type(playerInfo) == "table" then
+        return playerInfo.classFilename or playerInfo.classFileName
+            or playerInfo.class or playerInfo.classID or playerInfo.className
+    end
+    return classFile or className
+end
+
+local function MatchesPlayerName(leftName, rightName)
+    if type(leftName) ~= "string" or type(rightName) ~= "string" then return false end
+    leftName = string.lower(leftName)
+    rightName = string.lower(rightName)
+    if leftName == rightName then return true end
+    if string.find(leftName, "-", 1, true) and string.find(rightName, "-", 1, true) then
+        return false
+    end
+    return string.match(leftName, "^[^-]+") == string.match(rightName, "^[^-]+")
+end
+
 -- Пул для FontString
 local fontStringPool = {}
 local activeStrings = {}
@@ -46,6 +92,10 @@ local mainGui = nil
 local filterGui = nil
 local helpGui = nil
 local UpdateGUIText
+local RequestPremadeGroupRefresh
+local premadeGroupResults = {}
+local premadeGroupStatus = "Поиск ЗСГ ещё не запускался."
+local premadeRefreshButton
 local CreateFilterGUI
 local CreateHelpGUI
 local MAIN_MIN_WIDTH = 430
@@ -317,6 +367,106 @@ CreateMainGUI = function()
     local title = gui:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     title:SetPoint("TOPLEFT", 16, -15)
     title:SetText("Sirus BP Tracker")
+
+    local activeCharacterBtn = CreateFrame("Button", nil, gui)
+    activeCharacterBtn:SetPoint("LEFT", title, "RIGHT", 8, 0)
+    activeCharacterBtn:RegisterForClicks("LeftButtonUp")
+    local activeCharacterName = activeCharacterBtn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    activeCharacterName:SetPoint("LEFT")
+
+    local function UpdateActiveCharacterFilterHeader()
+        if not SirusBPTrackerConfig then SirusBPTrackerConfig = {} end
+        local characterName = UnitName("player") or ""
+        local _, classToken = UnitClass("player")
+        classToken = classToken or ""
+
+        local realmName = GetRealmName()
+        local realmData = ramCacheDB and ramCacheDB[realmName]
+        if realmData and realmData[characterName] and realmData[characterName].class then
+            classToken = realmData[characterName].class
+        end
+
+        activeCharacterName:SetText(characterName)
+        activeCharacterName:SetFont("Fonts\\FRIZQT__.TTF", 11, "OUTLINE")
+        activeCharacterBtn:SetSize(math.max(20, activeCharacterName:GetStringWidth()), 18)
+
+        if SirusBPTrackerConfig.ActiveCharacterFilter then
+            local hexColor = CLASS_COLORS[classToken] or "ffffff"
+            local red = tonumber(string.sub(hexColor, 1, 2), 16) / 255
+            local green = tonumber(string.sub(hexColor, 3, 4), 16) / 255
+            local blue = tonumber(string.sub(hexColor, 5, 6), 16) / 255
+            activeCharacterName:SetTextColor(red, green, blue, 1)
+        else
+            activeCharacterName:SetTextColor(0.65, 0.65, 0.65, 1)
+        end
+    end
+
+    activeCharacterBtn:SetScript("OnEnter", function()
+        if not SirusBPTrackerConfig.ActiveCharacterFilter then
+            activeCharacterName:SetTextColor(0.85, 0.85, 0.85, 1)
+        end
+    end)
+    activeCharacterBtn:SetScript("OnLeave", UpdateActiveCharacterFilterHeader)
+    activeCharacterBtn:SetScript("OnClick", function()
+        if not SirusBPTrackerConfig then SirusBPTrackerConfig = {} end
+        if not SirusBPTrackerCharFilterDB then SirusBPTrackerCharFilterDB = {} end
+
+        local characterName = UnitName("player")
+        if not characterName or characterName == "" then return end
+
+        local realmName = GetRealmName()
+        local realmData = ramCacheDB and ramCacheDB[realmName]
+        if SirusBPTrackerConfig.ActiveCharacterFilter then
+            local savedFilter = SirusBPTrackerConfig.ActiveCharacterFilterSnapshot
+            if type(savedFilter) == "table" then
+                for name in pairs(SirusBPTrackerCharFilterDB) do
+                    SirusBPTrackerCharFilterDB[name] = savedFilter[name] ~= false
+                end
+            end
+            if realmData then
+                for name in pairs(realmData) do
+                    if type(savedFilter) == "table" then
+                        SirusBPTrackerCharFilterDB[name] = savedFilter[name] ~= false
+                    else
+                        SirusBPTrackerCharFilterDB[name] = true
+                    end
+                end
+            end
+            SirusBPTrackerConfig.ActiveCharacterFilter = false
+            SirusBPTrackerConfig.ActiveCharacterFilterSnapshot = nil
+        else
+            local snapshot = {}
+            if realmData then
+                for name in pairs(realmData) do
+                    snapshot[name] = SirusBPTrackerCharFilterDB[name] ~= false
+                end
+            end
+            for name, enabled in pairs(SirusBPTrackerCharFilterDB) do
+                snapshot[name] = enabled
+            end
+            SirusBPTrackerConfig.ActiveCharacterFilterSnapshot = snapshot
+
+            if realmData then
+                for name in pairs(realmData) do
+                    SirusBPTrackerCharFilterDB[name] = false
+                end
+            end
+            for name in pairs(SirusBPTrackerCharFilterDB) do
+                SirusBPTrackerCharFilterDB[name] = false
+            end
+            SirusBPTrackerCharFilterDB[characterName] = true
+            SirusBPTrackerConfig.ActiveCharacterFilter = true
+        end
+
+        UpdateActiveCharacterFilterHeader()
+        if UpdateGUIText then UpdateGUIText() end
+        if DrawActivitiesTab and activitiesScrollFrame and activitiesScrollFrame:IsShown() then
+            DrawActivitiesTab()
+        end
+    end)
+
+    gui.UpdateActiveCharacterFilterHeader = UpdateActiveCharacterFilterHeader
+    UpdateActiveCharacterFilterHeader()
 
     local topControls = CreateFrame("Frame", nil, gui)
     topControls:SetSize(116, 28)
@@ -881,6 +1031,9 @@ CreateMainGUI = function()
         
         -- Вызываем оригинальное управление холстами и подсветкой главных вкладок
         originalSwitchTab(id)
+        if id == 2 and RequestPremadeGroupRefresh then
+            RequestPremadeGroupRefresh()
+        end
         
         -- ЖЕСТКОЕ УПРАВЛЕНИЕ ВИДИМОСТЬЮ ВТОРОГО РЯДА СУБ-ВКЛАДОК
         if id == 1 then
@@ -1022,6 +1175,23 @@ local function ClearFontStringPool()
     activeStrings = {}
 end
 
+local function IsKnownBattlePassQuest(questID)
+    if not questID then return false end
+    if SirusBPTrackerFilterDB and SirusBPTrackerFilterDB[questID] ~= nil then return true end
+
+    local realmData = ramCacheDB[GetRealmName()]
+    if realmData then
+        for _, data in pairs(realmData) do
+            local quest = type(data) == "table" and data.quests
+                and (data.quests[questID] or data.quests[tostring(questID)])
+            if quest and (quest.type == 1 or quest.type == 2) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 --sbpt-v172: ПОЛНЫЙ МОНОЛИТ UI С ОБНОВЛЕНИЕМ НА ЛЕТУ И ПОИСКОМ ТВИНКОВ СТРОГО ПО ID КВЕСТОВ
 UpdateGUIText = function()
     newQuestTagLabels = {}
@@ -1030,6 +1200,7 @@ UpdateGUIText = function()
     newQuestTagPulse:Hide()
 
     local gui = CreateMainGUI()
+    if gui.UpdateActiveCharacterFilterHeader then gui.UpdateActiveCharacterFilterHeader() end
     if gui.UpdateCharacterSummary then gui.UpdateCharacterSummary() end
     local child = gui.scrollChild
     local sborChild = gui.sborScrollChild
@@ -1066,6 +1237,41 @@ UpdateGUIText = function()
 
         yOffset = -10
         sborBtnIdx = 1
+
+        local premadeCount = 0
+        for _ in pairs(premadeGroupResults) do premadeCount = premadeCount + 1 end
+        local statusFs = AcquireFontString(sborChild, "GameFontNormal", 0.65, 0.78, 0.9,
+            "LEFT", math.max(1, sborChild:GetWidth() - 165), 15, yOffset)
+        statusFs:SetText(premadeGroupStatus or ("ЗСГ найдено: " .. premadeCount))
+        local statusY = yOffset
+        table.insert(sborChild.widgets, statusFs)
+
+        if not premadeRefreshButton then
+            premadeRefreshButton = CreateFrame("Button", nil, sborChild)
+            premadeRefreshButton:SetSize(130, 20)
+            premadeRefreshButton.text = premadeRefreshButton:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+            premadeRefreshButton.text:SetPoint("CENTER")
+            premadeRefreshButton.text:SetText("Обновить ЗСГ")
+            SetBlueTabStyle(premadeRefreshButton, false)
+            premadeRefreshButton:SetScript("OnEnter", function(self)
+                self:SetBackdropColor(0.11, 0.28, 0.46, 1)
+                self:SetBackdropBorderColor(0.25, 0.65, 0.9, 1)
+            end)
+            premadeRefreshButton:SetScript("OnLeave", function(self)
+                SetBlueTabStyle(self, false)
+            end)
+            premadeRefreshButton:SetScript("OnClick", function()
+                if RequestPremadeGroupRefresh then
+                    RequestPremadeGroupRefresh(true)
+                end
+            end)
+        end
+        premadeRefreshButton:SetParent(sborChild)
+        premadeRefreshButton:ClearAllPoints()
+        premadeRefreshButton:SetPoint("TOPRIGHT", sborChild, "TOPRIGHT", -15, statusY)
+        premadeRefreshButton:Show()
+        table.insert(sborChild.widgets, premadeRefreshButton)
+        yOffset = statusY - (math.max(statusFs:GetStringHeight(), 20) + 8)
         
         local flatAuthorsList = {}
         if SirusBPTrackerDB["QUEST_LFG"] then
@@ -1097,6 +1303,37 @@ UpdateGUIText = function()
             end
         end
 
+        for _, group in pairs(premadeGroupResults) do
+            local questID = tonumber(group.questID)
+            local allowedToRender = true
+            if allowedToRender and SirusBPTrackerConfig.OnlyBpSbors == true then
+                allowedToRender = IsKnownBattlePassQuest(questID)
+            end
+
+            if allowedToRender then
+                local elapsedSec = math.max(0, currentTime - (group.time or currentTime))
+                table.insert(flatAuthorsList, {
+                    auth = {
+                        name = group.leaderName or "Лидер неизвестен",
+                        msg = group.message,
+                        class = group.class
+                    },
+                    sbor = {
+                        questID = questID,
+                        questName = group.questName,
+                        listingName = group.listingName,
+                        hexColor = "66ccff"
+                    },
+                    time = group.time or currentTime,
+                    elapsedSec = elapsedSec,
+                    source = "premade",
+                    canWhisper = group.leaderName and group.leaderName ~= "",
+                    groupLink = group.groupLink,
+                    groupText = "[ЗСГ]"
+                })
+            end
+        end
+
         table.sort(flatAuthorsList, function(a, b)
             return (a.time or 0) > (b.time or 0)
         end)
@@ -1110,13 +1347,15 @@ UpdateGUIText = function()
             local timeStr = (elapsedMin == 0) and "только что" or (elapsedMin .. " мин. назад")
 
             local currentClass = auth.class or "WHITE"
-            if currentClass == "WHITE" or currentClass == "UNKNOWN" then
+            currentClass = ResolveClassToken(currentClass)
+            if not currentClass then
                 local _, classEng = UnitClass(auth.name)
-                if classEng and classEng ~= "" then currentClass = classEng end
+                currentClass = ResolveClassToken(classEng)
             end
-            local classHex = CLASS_COLORS[currentClass] or "ffffff"
+            local classHex = CLASS_COLORS[currentClass or ""] or "ffffff"
             local hexColor = sbor.hexColor or "ff8040"
             local questFullName = sbor.questName or "Задание"
+            local listingName = item.source == "premade" and sbor.listingName or nil
             local targetQuestID = tonumber(sbor.questID)
             local rawMessage = tostring(auth.msg or "")
             local questColor = string.match(rawMessage, "|c(%x%x%x%x%x%x%x%x)|Hquest:" .. tostring(targetQuestID or "") .. "[^|]*|h")
@@ -1124,10 +1363,17 @@ UpdateGUIText = function()
 
             local cleanMsg = rawMessage
             cleanMsg = string.gsub(cleanMsg, "|Hquest:.-|h%[.-%]|h", ""):gsub("|Hquest:.-|h.-|h", "")
-            local groupLink, groupText = string.match(cleanMsg, "|H(lfglist:[^|]+)|h(.-)|h")
-            local groupColor = string.match(cleanMsg, "|c(%x%x%x%x%x%x%x%x)|Hlfglist:[^|]+|h")
-            groupColor = groupColor and string.sub(groupColor, 3) or "ffffff"
-            cleanMsg = string.gsub(cleanMsg, "|Hlfglist:[^|]+|h.-|h", "")
+            local groupLink, groupText, groupColor
+            if item.source == "premade" then
+                groupLink = item.groupLink
+                groupText = item.groupText
+                groupColor = "66ccff"
+            else
+                groupLink, groupText = string.match(cleanMsg, "|H(lfglist:[^|]+)|h(.-)|h")
+                groupColor = string.match(cleanMsg, "|c(%x%x%x%x%x%x%x%x)|Hlfglist:[^|]+|h")
+                groupColor = groupColor and string.sub(groupColor, 3) or "ffffff"
+                cleanMsg = string.gsub(cleanMsg, "|Hlfglist:[^|]+|h.-|h", "")
+            end
             cleanMsg = string.gsub(cleanMsg, "|Hplayer:.-|h.-|h", ""):gsub("%[?" .. questFullName .. "%]?", "")
             cleanMsg = string.gsub(cleanMsg, "|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
             cleanMsg = string.gsub(cleanMsg, "^%s*:%s*", ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -1185,8 +1431,16 @@ UpdateGUIText = function()
             sborLine:SetWidth(math.max(1, rowWidth - 120))
             sborLine:SetJustifyH("LEFT")
             sborLine:SetNonSpaceWrap(true)
-            local groupDisplay = groupLink and groupText and groupText ~= "" and groupText or nil
-            local lineContent = string.format("%s|cff%s[%s]|r ", twinsLine, questColor, questFullName)
+            local groupDisplay = item.source ~= "premade"
+                and groupLink and groupText and groupText ~= "" and groupText or nil
+            local lineContent
+            if listingName and listingName ~= "" and listingName ~= questFullName then
+                lineContent = string.format("%s|cff66ccff[%s]|r |cff%s[%s]|r ",
+                    twinsLine, listingName, questColor, questFullName)
+            else
+                lineContent = string.format("%s|cff%s[%s]|r ",
+                    twinsLine, questColor, listingName or questFullName)
+            end
             local groupOffset, groupWidth
             if groupDisplay then
                 local measureText = sborRow:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -1222,6 +1476,16 @@ UpdateGUIText = function()
             rowBtn:SetAllPoints(sborRow)
             rowBtn.questName = questFullName
             rowBtn.questID = targetQuestID
+            rowBtn.groupLink = item.source == "premade" and groupLink or nil
+            rowBtn.groupText = item.source == "premade" and groupText or nil
+            if rowBtn.groupLink then
+                rowBtn:RegisterForClicks("LeftButtonUp")
+                rowBtn:SetScript("OnClick", function(self)
+                    if SetItemRef then
+                        SetItemRef(self.groupLink, self.groupText, "LeftButton", DEFAULT_CHAT_FRAME)
+                    end
+                end)
+            end
             sborBtnIdx = sborBtnIdx + 1
 
 --sbpt-v227: ЧИСТЫЙ ОЗУ-ТУЛТИП СБОРОВ: МГНОВЕННЫЙ ВЫВОД ТВИНКОВ ПО ЛОКАЛЬНОЙ БАЗЕ БЕЗ ЗАПРОСОВ К СЕРВЕРУ
@@ -1233,7 +1497,8 @@ UpdateGUIText = function()
                 -- Вытаскиваем точный числовой ID квеста созывалы
                 local targetQuestID = tonumber(self.questID) or (sbor and tonumber(sbor.questID))
                 if not targetQuestID then
-                    GameTooltip:AddLine("|cff888888Загрузка данных задания...|r")
+                    GameTooltip:AddLine(self.questName or "ЗСГ")
+                    GameTooltip:AddLine("|cff888888В записи группы не указано задание БП.|r")
                     GameTooltip:Show()
                     return
                 end
@@ -1326,7 +1591,7 @@ UpdateGUIText = function()
             authorButton:SetFrameLevel(rowBtn:GetFrameLevel() + 1)
             authorButton:SetSize(math.max(1, authorWidth), 18)
             authorButton:SetPoint("TOPLEFT", sborRow, "TOPLEFT", 120 + authorOffset, 0)
-            authorButton.authorName = auth.name
+            authorButton.authorName = (item.source ~= "premade" or item.canWhisper) and auth.name or nil
             authorButton:SetScript("OnClick", function(self)
                 if ChatFrame_OpenChat and self.authorName then
                     ChatFrame_OpenChat("/ш " .. tostring(self.authorName) .. " ", DEFAULT_CHAT_FRAME)
@@ -1340,6 +1605,14 @@ UpdateGUIText = function()
             table.insert(sborChild.widgets, rowBtn)
             table.insert(sborChild.widgets, authorOffsetText)
             table.insert(sborChild.widgets, authorButton)
+        end
+        if #flatAuthorsList == 0 then
+            local emptyText = premadeGroupStatus or "Актуальных сборов пока нет."
+            local emptyFs = AcquireFontString(sborChild, "GameFontNormal", 0.7, 0.7, 0.7,
+                "LEFT", sborChild:GetWidth() - 20, 15, yOffset)
+            emptyFs:SetText(emptyText)
+            yOffset = yOffset - (emptyFs:GetStringHeight() + 10)
+            table.insert(sborChild.widgets, emptyFs)
         end
         sborChild:SetHeight(math.abs(yOffset) + 20)
     end
@@ -1723,6 +1996,415 @@ UpdateGUIText = function()
   end
 end
 
+local premadeSearchFrame = CreateFrame("Frame")
+local premadeSearchState = {
+    categories = {},
+    categoryIndex = 0,
+    retryCategories = {},
+    retryIndex = 0,
+    retrying = false,
+    unansweredCategories = {},
+    currentCategoryID = nil,
+    gathered = {},
+    running = false,
+    wait = 0,
+    responseReceived = false,
+    responseSettle = 0,
+    nextRefresh = 0,
+    worldReady = false,
+    nativePaused = false,
+    initialScanComplete = false,
+    failed = false,
+    refreshPending = false
+}
+
+local PREMADE_REFRESH_INTERVAL = 60
+local PREMADE_SEARCH_TIMEOUT = 8
+local PREMADE_SEARCH_RETRY_TIMEOUT = 15
+local PREMADE_SEARCH_RESULT_SETTLE = 1.5
+local PREMADE_CATEGORIES = {
+    { name = "Зоны и задания", key = "zonesAndQuests", defaultEnabled = true },
+    { name = "Подземелья", key = "dungeons", defaultEnabled = true },
+    { name = "Рейды", key = "raids", defaultEnabled = true },
+    { name = "Другое", key = "other", defaultEnabled = true },
+    { name = "Поля боя", key = "battlegrounds", defaultEnabled = false },
+    { name = "PvP", key = "pvp", defaultEnabled = false }
+}
+local PREMADE_CATEGORY_CONFIG_KEYS = {}
+for _, category in ipairs(PREMADE_CATEGORIES) do
+    PREMADE_CATEGORY_CONFIG_KEYS[string.lower(category.name)] = category.key
+end
+
+local function EnsurePremadeCategoryConfig()
+    if type(SirusBPTrackerConfig) ~= "table" then SirusBPTrackerConfig = {} end
+    if type(SirusBPTrackerConfig.PremadeCategories) ~= "table" then
+        SirusBPTrackerConfig.PremadeCategories = {}
+    end
+    local config = SirusBPTrackerConfig.PremadeCategories
+    for _, category in ipairs(PREMADE_CATEGORIES) do
+        if config[category.key] == nil then
+            config[category.key] = category.defaultEnabled
+        end
+    end
+    return config
+end
+
+local function IsNativeGroupFinderOpen()
+    local frameNames = { "LFGListFrame", "LFDParentFrame" }
+    for _, frameName in ipairs(frameNames) do
+        local nativeFrame = _G[frameName]
+        if nativeFrame and nativeFrame.IsVisible and nativeFrame:IsVisible() then
+            return true
+        end
+    end
+    return false
+end
+
+local function SetPremadeSearchStatus(status)
+    if premadeGroupStatus == status then return end
+    premadeGroupStatus = status
+    if mainGui and mainGui:IsShown() and SirusBPTrackerConfig
+        and SirusBPTrackerConfig.ActiveTab == 2 and UpdateGUIText then
+        UpdateGUIText()
+    end
+end
+
+local function PausePremadeSearchForNativeWindow()
+    local state = premadeSearchState
+    if state.running then
+        state.running = false
+        state.gathered = {}
+    end
+    state.nativePaused = true
+    state.nextRefresh = GetTime() + 5
+
+    local groupCount = 0
+    for _ in pairs(premadeGroupResults) do groupCount = groupCount + 1 end
+    SetPremadeSearchStatus("ЗСГ найдено: " .. groupCount .. " | Пауза: штатный поиск")
+end
+
+local function CollectPremadeSearchResults()
+    if not C_LFGList or not C_LFGList.GetSearchResults or not C_LFGList.GetSearchResultInfo then
+        premadeSearchState.failed = true
+        return
+    end
+
+    local ok, _, resultIDs = pcall(C_LFGList.GetSearchResults)
+    if not ok or type(resultIDs) ~= "table" then
+        premadeSearchState.failed = true
+        return
+    end
+
+    local categoryID = premadeSearchState.currentCategoryID
+    for _, resultID in ipairs(resultIDs) do
+        local infoOk, info = pcall(C_LFGList.GetSearchResultInfo, resultID)
+        if infoOk and type(info) == "table" and not info.isDelisted then
+            local resultCategoryID = tonumber(info.categoryID)
+            if not resultCategoryID or not tonumber(categoryID) or resultCategoryID == tonumber(categoryID) then
+                local questID = tonumber(info.questID)
+                if questID and questID <= 0 then questID = nil end
+                local leaderName = info.leaderName
+                local searchResultID = info.searchResultID or resultID
+                local leaderClass = info.leaderClass
+                if C_LFGList.GetSearchResultLeaderInfo then
+                    local leaderOk, leaderInfo, _, legacyClassFile, legacyClassName =
+                        pcall(C_LFGList.GetSearchResultLeaderInfo, searchResultID)
+                    if leaderOk and type(leaderInfo) == "table" then
+                        leaderName = leaderInfo.name or leaderName
+                        leaderClass = ExtractClassFromPlayerInfo(leaderInfo)
+                            or leaderClass
+                    elseif leaderOk then
+                        leaderName = leaderInfo or leaderName
+                        leaderClass = legacyClassFile or legacyClassName or leaderClass
+                    end
+                end
+                if not ResolveClassToken(leaderClass) and C_LFGList.GetSearchResultPlayerInfo then
+                    local memberLimit = math.min(40, tonumber(info.numMembers) or 40)
+                    for memberIndex = 1, memberLimit do
+                        local playerOk, playerInfo, _, memberClassFile, memberClassName =
+                            pcall(C_LFGList.GetSearchResultPlayerInfo, searchResultID, memberIndex)
+                        if not playerOk or playerInfo == nil then break end
+
+                        local memberName = type(playerInfo) == "table" and playerInfo.name or playerInfo
+                        local isLeader = type(playerInfo) == "table" and playerInfo.isLeader == true
+                        if isLeader or MatchesPlayerName(memberName, leaderName) then
+                            leaderClass = ExtractClassFromPlayerInfo(
+                                playerInfo, memberClassFile, memberClassName) or leaderClass
+                            if ResolveClassToken(leaderClass) then break end
+                        end
+                    end
+                end
+
+                local activityName = ""
+                if info.activityID and C_LFGList.GetActivityFullName then
+                    local nameOk, name = pcall(C_LFGList.GetActivityFullName, info.activityID, questID)
+                    if nameOk and type(name) == "string" then activityName = name end
+                end
+
+                local age = math.max(0, tonumber(info.age) or 0)
+                local activityID = info.activityID
+                local storedCategoryID = resultCategoryID or categoryID
+                local groupLink
+                if activityID and categoryID then
+                    groupLink = string.format("lfglist:%s:%s:%s",
+                        tostring(searchResultID), tostring(activityID), tostring(storedCategoryID))
+                end
+                premadeSearchState.gathered[tostring(storedCategoryID) .. ":" .. tostring(searchResultID)] = {
+                    questID = questID,
+                    questName = activityName ~= "" and activityName or info.name or "Группа",
+                    listingName = info.name and info.name ~= "" and info.name or nil,
+                    leaderName = leaderName and leaderName ~= "" and leaderName or nil,
+                    class = leaderClass,
+                    message = info.comment and info.comment ~= "" and info.comment or "",
+                    time = time() - age,
+                    groupLink = groupLink
+                }
+            end
+        end
+    end
+end
+
+local function FinishPremadeSearch()
+    local state = premadeSearchState
+    state.running = false
+    if state.refreshPending then
+        state.refreshPending = false
+        state.nextRefresh = GetTime()
+    elseif state.nextRefresh < GetTime() then
+        state.nextRefresh = GetTime() + PREMADE_REFRESH_INTERVAL
+    end
+
+    if state.failed then
+        premadeGroupStatus = "Не удалось обновить список ЗСГ."
+    else
+        for _, categoryID in ipairs(state.unansweredCategories) do
+            local categoryPrefix = tostring(categoryID) .. ":"
+            for groupKey, group in pairs(premadeGroupResults) do
+                if string.sub(groupKey, 1, #categoryPrefix) == categoryPrefix
+                    and not state.gathered[groupKey] then
+                    state.gathered[groupKey] = group
+                end
+            end
+        end
+
+        local groupCount = 0
+        for _ in pairs(state.gathered) do groupCount = groupCount + 1 end
+        if state.initialScanComplete and SBPT_CheckAndIncrementNotification then
+            for groupKey, group in pairs(state.gathered) do
+                if not premadeGroupResults[groupKey] then
+                    if group.leaderName then
+                        SBPT_CheckAndIncrementNotification(group.questID, group.leaderName)
+                    end
+                end
+            end
+        end
+        premadeGroupResults = state.gathered
+        state.initialScanComplete = true
+        premadeGroupStatus = "ЗСГ найдено: " .. groupCount
+        if #state.unansweredCategories > 0 then
+            premadeGroupStatus = premadeGroupStatus
+                .. " | Без ответа: " .. #state.unansweredCategories
+        end
+    end
+
+    if mainGui and mainGui:IsShown() and SirusBPTrackerConfig
+        and SirusBPTrackerConfig.ActiveTab == 2 and UpdateGUIText then
+        UpdateGUIText()
+    end
+end
+
+local function StartNextPremadeCategorySearch()
+    local state = premadeSearchState
+    local categoryID
+    if state.retrying then
+        if state.retryIndex > #state.retryCategories then
+            FinishPremadeSearch()
+            return
+        end
+        categoryID = state.retryCategories[state.retryIndex]
+    else
+        if state.categoryIndex > #state.categories then
+            if #state.retryCategories == 0 then
+                FinishPremadeSearch()
+                return
+            end
+            state.retrying = true
+            state.retryIndex = 1
+            SetPremadeSearchStatus("Повторный запрос категорий без ответа...")
+            StartNextPremadeCategorySearch()
+            return
+        end
+        categoryID = state.categories[state.categoryIndex]
+    end
+
+    state.currentCategoryID = categoryID
+    state.responseReceived = false
+    state.responseSettle = 0
+    state.wait = state.retrying and PREMADE_SEARCH_RETRY_TIMEOUT or PREMADE_SEARCH_TIMEOUT
+    local ok, result = pcall(C_LFGList.Search, categoryID, "", 0, nil)
+    if not ok or result == false then
+        state.wait = 0
+    end
+end
+
+RequestPremadeGroupRefresh = function(force)
+    local state = premadeSearchState
+    local now = GetTime()
+    if state.running then
+        if force then state.refreshPending = true end
+        return
+    end
+    if not force and now < state.nextRefresh then return end
+
+    if IsNativeGroupFinderOpen() then
+        PausePremadeSearchForNativeWindow()
+        return
+    end
+
+    if InCombatLockdown and InCombatLockdown() then
+        premadeGroupStatus = "Поиск ЗСГ будет обновлён после боя."
+        state.nextRefresh = now + 5
+        if mainGui and mainGui:IsShown() and SirusBPTrackerConfig
+            and SirusBPTrackerConfig.ActiveTab == 2 then
+            UpdateGUIText()
+        end
+        return
+    end
+
+    local finderEnabled = false
+    if C_LFGList and C_LFGList.IsPremadeGroupFinderEnabled then
+        local enabledOk, enabled = pcall(C_LFGList.IsPremadeGroupFinderEnabled)
+        finderEnabled = enabledOk and enabled and true or false
+    end
+    if not finderEnabled or not C_LFGList.GetAvailableCategories or not C_LFGList.Search then
+        premadeGroupStatus = "Поиск ЗСГ недоступен на этом сервере."
+        state.nextRefresh = now + PREMADE_REFRESH_INTERVAL
+        if mainGui and mainGui:IsShown() and SirusBPTrackerConfig.ActiveTab == 2 then UpdateGUIText() end
+        return
+    end
+
+    if not C_LFGList.GetLfgCategoryInfo then
+        premadeGroupStatus = "Не удалось определить категории поиска ЗСГ."
+        state.nextRefresh = now + PREMADE_REFRESH_INTERVAL
+        if mainGui and mainGui:IsShown() and SirusBPTrackerConfig.ActiveTab == 2 then UpdateGUIText() end
+        return
+    end
+
+    local ok, availableCategories = pcall(C_LFGList.GetAvailableCategories, 0)
+    if not ok or type(availableCategories) ~= "table" or #availableCategories == 0 then
+        premadeGroupStatus = "Нет доступных категорий поиска ЗСГ."
+        state.nextRefresh = now + PREMADE_REFRESH_INTERVAL
+        if mainGui and mainGui:IsShown() and SirusBPTrackerConfig.ActiveTab == 2 then UpdateGUIText() end
+        return
+    end
+
+    local categories = {}
+    local hasSupportedCategory = false
+    local categoryConfig = EnsurePremadeCategoryConfig()
+    for _, categoryID in ipairs(availableCategories) do
+        local categoryOk, categoryInfo = pcall(C_LFGList.GetLfgCategoryInfo, categoryID)
+        local categoryName = categoryOk and categoryInfo and categoryInfo.name
+        local categoryKey = type(categoryName) == "string"
+            and PREMADE_CATEGORY_CONFIG_KEYS[string.lower(categoryName)]
+        if categoryKey then
+            hasSupportedCategory = true
+            if categoryConfig[categoryKey] then table.insert(categories, categoryID) end
+        end
+    end
+
+    if #categories == 0 then
+        if hasSupportedCategory then
+            premadeGroupResults = {}
+            premadeGroupStatus = "Все категории ЗСГ отключены в настройках."
+        else
+            premadeGroupStatus = "Не найдены категории Зоны и задания, Подземелья, Рейды или Другое."
+        end
+        state.nextRefresh = now + PREMADE_REFRESH_INTERVAL
+        if mainGui and mainGui:IsShown() and SirusBPTrackerConfig.ActiveTab == 2 then UpdateGUIText() end
+        return
+    end
+
+    state.categories = categories
+    state.categoryIndex = 1
+    state.retryCategories = {}
+    state.retryIndex = 0
+    state.retrying = false
+    state.unansweredCategories = {}
+    state.currentCategoryID = nil
+    state.gathered = {}
+    state.failed = false
+    state.running = true
+    state.refreshPending = false
+    state.nextRefresh = now + PREMADE_REFRESH_INTERVAL
+    premadeGroupStatus = "Обновление списка ЗСГ..."
+    if mainGui and mainGui:IsShown() and SirusBPTrackerConfig.ActiveTab == 2 then UpdateGUIText() end
+    StartNextPremadeCategorySearch()
+end
+
+if premadeSearchFrame.RegisterCustomEvent then
+    pcall(premadeSearchFrame.RegisterCustomEvent, premadeSearchFrame, "LFG_LIST_SEARCH_RESULTS_RECEIVED")
+end
+premadeSearchFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+premadeSearchFrame:RegisterEvent("PLAYER_REGEN_ENABLED")
+premadeSearchFrame:SetScript("OnEvent", function(_, event)
+    if event == "PLAYER_ENTERING_WORLD" then
+        if not premadeSearchState.worldReady then
+            premadeSearchState.worldReady = true
+            premadeSearchState.nextRefresh = 0
+            RequestPremadeGroupRefresh()
+        end
+    elseif event == "PLAYER_REGEN_ENABLED" then
+        if not premadeSearchState.running and GetTime() >= premadeSearchState.nextRefresh then
+            RequestPremadeGroupRefresh()
+        end
+    elseif event == "LFG_LIST_SEARCH_RESULTS_RECEIVED" and premadeSearchState.running then
+        premadeSearchState.responseReceived = true
+        premadeSearchState.responseSettle = PREMADE_SEARCH_RESULT_SETTLE
+    end
+end)
+premadeSearchFrame:SetScript("OnUpdate", function(_, elapsed)
+    local state = premadeSearchState
+    if IsNativeGroupFinderOpen() then
+        if not state.nativePaused then
+            PausePremadeSearchForNativeWindow()
+        end
+        return
+    elseif state.nativePaused then
+        state.nativePaused = false
+        state.nextRefresh = GetTime() + 5
+        local groupCount = 0
+        for _ in pairs(premadeGroupResults) do groupCount = groupCount + 1 end
+        SetPremadeSearchStatus("ЗСГ найдено: " .. groupCount .. " | Возобновление через 5 сек.")
+    end
+
+    if state.running then
+        if InCombatLockdown and InCombatLockdown() then return end
+        state.wait = state.wait - elapsed
+        if state.responseReceived then
+            state.responseSettle = state.responseSettle - elapsed
+        end
+        if state.responseReceived and state.responseSettle <= 0 then
+            CollectPremadeSearchResults()
+            if state.retrying then
+                state.retryIndex = state.retryIndex + 1
+            else
+                state.categoryIndex = state.categoryIndex + 1
+            end
+            StartNextPremadeCategorySearch()
+        elseif not state.responseReceived and state.wait <= 0 then
+            if state.retrying then
+                table.insert(state.unansweredCategories, state.currentCategoryID)
+                state.retryIndex = state.retryIndex + 1
+            else
+                table.insert(state.retryCategories, state.currentCategoryID)
+                state.categoryIndex = state.categoryIndex + 1
+            end
+            StartNextPremadeCategorySearch()
+        end
+    elseif state.worldReady and GetTime() >= state.nextRefresh then
+        RequestPremadeGroupRefresh()
+    end
+end)
 
 --sbpt-v225: ЛФГ-ПАРСЕР ЧАТА ПИШЕТ СБОРЫ НАПРЯМУЮ В WTF-ФАЙЛ ДЛЯ ИДЕАЛЬНОЙ СИНХРОНИЗАЦИИ С ТУЛТИПАМИ
 chatAuthorsBuffer = chatAuthorsBuffer or {}
@@ -1929,12 +2611,12 @@ CreateFilterGUI = function()
     end)
 
     local settingsTabs = {}
-    local settingsTabNames = { "Основные", "Персонажи", "Квесты" }
-    for i = 1, 3 do
+    local settingsTabNames = { "Основные", "Персонажи", "Квесты", "ЗСГ" }
+    for i = 1, 4 do
         local tabIndex = i
         local tab = CreateFrame("Button", nil, fGui)
-        tab:SetSize(150, 24)
-        tab:SetPoint("TOPLEFT", fGui, "TOPLEFT", 12 + (i - 1) * 155, -40)
+        tab:SetSize(112, 24)
+        tab:SetPoint("TOPLEFT", fGui, "TOPLEFT", 12 + (i - 1) * 116, -40)
         tab.text = tab:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
         tab.text:SetPoint("CENTER")
         tab.text:SetText(settingsTabNames[tabIndex])
@@ -1947,7 +2629,7 @@ CreateFilterGUI = function()
     scrollFrame:SetPoint("BOTTOMRIGHT", fGui, "BOTTOMRIGHT", -30, 10)
 
     local pages = {}
-    for i = 1, 3 do
+    for i = 1, 4 do
         local page = CreateFrame("Frame", nil, scrollFrame)
         page:SetSize(440, 1)
         page:Hide()
@@ -2167,6 +2849,56 @@ CreateFilterGUI = function()
             return
         end
 
+        if fGui.activePage == 4 then
+            local fyOffset = -5
+            local header = child:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            header:SetPoint("TOPLEFT", 10, fyOffset)
+            header:SetText("Категории для сканирования ЗСГ")
+            header:SetTextColor(0, 1, 1)
+            table.insert(child.widgets, header)
+            fyOffset = fyOffset - 30
+
+            local categoryConfig = EnsurePremadeCategoryConfig()
+            for index, category in ipairs(PREMADE_CATEGORIES) do
+                local selectedCategory = category
+                local cbName = "SirusBPPremadeCategoryCB_" .. index
+                local cb = _G[cbName] or CreateFrame("CheckButton", cbName, child, "InterfaceOptionsCheckButtonTemplate")
+                cb:SetParent(child)
+                cb:ClearAllPoints()
+                cb:SetPoint("TOPLEFT", 15, fyOffset)
+                cb:Show()
+                cb:SetChecked(categoryConfig[selectedCategory.key])
+                local templateText = _G[cbName .. "Text"]
+                if templateText then
+                    templateText:SetText("")
+                    templateText:Hide()
+                end
+                cb:SetScript("OnClick", function(self)
+                    categoryConfig[selectedCategory.key] = self:GetChecked() and true or false
+                    if RequestPremadeGroupRefresh then RequestPremadeGroupRefresh(true) end
+                end)
+
+                local label = cb.TextLabel or child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                cb.TextLabel = label
+                label:ClearAllPoints()
+                label:SetPoint("LEFT", cb, "RIGHT", 5, 1)
+                label:SetText(selectedCategory.name)
+                label:Show()
+
+                table.insert(child.widgets, cb)
+                table.insert(child.widgets, label)
+                fyOffset = fyOffset - 28
+            end
+
+            local hint = child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            hint:SetPoint("TOPLEFT", 15, fyOffset - 4)
+            hint:SetText("После изменения настроек список ЗСГ будет обновлён.")
+            hint:SetTextColor(0.7, 0.7, 0.7, 1)
+            table.insert(child.widgets, hint)
+            child:SetHeight(math.abs(fyOffset) + 35)
+            return
+        end
+
         local uniqueCharacters = {}
         local questsByCat = { ["Ежедневные"] = {}, ["Сезонные"] = {} }
 
@@ -2219,7 +2951,27 @@ CreateFilterGUI = function()
                 cb:SetParent(child) cb:ClearAllPoints() cb:SetPoint("TOPLEFT", 15, fyOffset) cb:Show()
                 cb:SetChecked(SirusBPTrackerCharFilterDB[characterName])
                 cb:SetScript("OnClick", function(self)
+                    local savedFilter = SirusBPTrackerConfig and SirusBPTrackerConfig.ActiveCharacterFilterSnapshot
+                    if SirusBPTrackerConfig and SirusBPTrackerConfig.ActiveCharacterFilter and type(savedFilter) == "table" then
+                        for name in pairs(SirusBPTrackerCharFilterDB) do
+                            SirusBPTrackerCharFilterDB[name] = savedFilter[name] ~= false
+                        end
+                        local realmName = GetRealmName()
+                        local realmData = ramCacheDB and ramCacheDB[realmName]
+                        if realmData then
+                            for name in pairs(realmData) do
+                                SirusBPTrackerCharFilterDB[name] = savedFilter[name] ~= false
+                            end
+                        end
+                    end
                     SirusBPTrackerCharFilterDB[characterName] = self:GetChecked() and true or false
+                    if SirusBPTrackerConfig then
+                        SirusBPTrackerConfig.ActiveCharacterFilter = false
+                        SirusBPTrackerConfig.ActiveCharacterFilterSnapshot = nil
+                    end
+                    if mainGui and mainGui.UpdateActiveCharacterFilterHeader then
+                        mainGui.UpdateActiveCharacterFilterHeader()
+                    end
                     if UpdateGUIText then UpdateGUIText() end
                     if DrawActivitiesTab and activitiesScrollFrame and activitiesScrollFrame:IsShown() then
                         DrawActivitiesTab()

@@ -2,7 +2,7 @@
 ## Title: Sirus BP Tracker
 ## Notes: Отслеживание заданий боевого пропуска для всех персонажей
 ## Author: Медведж
-## Version: 1.33
+## Version: 1.34
 ## SavedVariables: SirusBPTrackerDB, SirusBPTrackerFilterDB, SirusBPTrackerCharFilterDB, SirusBPTrackerConfig, SirusBPTrackerNewQuestDB
 ## X-Sirus-Update: https://github.com/bearlyfire/SirusBPTracker/tree/master
 ## X-Sirus-Category: 17
